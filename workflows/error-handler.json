@@ -1,0 +1,49 @@
+{
+  "name": "Lead Qualifier — Error Handler",
+  "nodes": [
+    {
+      "id": "b1000000-0000-4000-8000-000000000001",
+      "name": "On Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [-200, 300],
+      "parameters": {}
+    },
+    {
+      "id": "b1000000-0000-4000-8000-000000000002",
+      "name": "Build Dead Letter Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [20, 300],
+      "parameters": {
+        "jsCode": "// A failed run that only appears in the n8n execution log is a silent data loss.\n// Capture enough to replay the lead by hand, and never log the payload verbatim.\nreturn $input.all().map((item) => {\n  const e = item.json.execution ?? {};\n  const w = item.json.workflow ?? {};\n  const lead = e.lastNodeExecuted ? item.json.trigger?.body ?? {} : {};\n\n  return {\n    json: {\n      severity: 'error',\n      workflowId: w.id ?? null,\n      workflowName: w.name ?? null,\n      executionId: e.id ?? null,\n      executionUrl: e.url ?? null,\n      failedNode: e.lastNodeExecuted ?? null,\n      message: String(e.error?.message ?? 'unknown error').slice(0, 500),\n      stack: String(e.error?.stack ?? '').slice(0, 1000),\n      failedAt: new Date().toISOString(),\n      replayHint: {\n        email: lead.email ?? null,\n        source: lead.source ?? null\n      }\n    }\n  };\n});"
+      }
+    },
+    {
+      "id": "b1000000-0000-4000-8000-000000000003",
+      "name": "Send to Dead Letter Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 300],
+      "parameters": {
+        "url": "https://example.invalid/dead-letter",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 10000,
+          "retry": { "retry": { "maxTries": 5, "waitBetweenTries": 5000 } }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On Workflow Error": { "main": [[{ "node": "Build Dead Letter Record", "type": "main", "index": 0 }]] },
+    "Build Dead Letter Record": { "main": [[{ "node": "Send to Dead Letter Queue", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}

@@ -1,0 +1,331 @@
+{
+  "name": "Lead Qualifier",
+  "nodes": [
+    {
+      "id": "a1000000-0000-4000-8000-000000000001",
+      "name": "Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [-460, 300],
+      "parameters": {
+        "path": "lead-intake",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000002",
+      "name": "Validate Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-240, 300],
+      "parameters": {
+        "jsCode": "// Reject malformed input at the edge so downstream nodes can assume a clean shape.\nconst REQUIRED = ['email', 'name', 'source'];\nconst EMAIL = /^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/;\n\nreturn $input.all().map((item) => {\n  const body = item.json.body ?? item.json;\n  const errors = [];\n\n  for (const field of REQUIRED) {\n    if (!body?.[field]) errors.push(`missing field: ${field}`);\n  }\n  if (body?.email && !EMAIL.test(String(body.email))) {\n    errors.push('invalid email format');\n  }\n\n  return {\n    json: {\n      valid: errors.length === 0,\n      errors,\n      lead: {\n        email: String(body?.email ?? '').trim().toLowerCase(),\n        name: String(body?.name ?? '').trim(),\n        company: String(body?.company ?? '').trim(),\n        source: String(body?.source ?? '').trim(),\n        message: String(body?.message ?? '').trim().slice(0, 2000),\n        receivedAt: new Date().toISOString(),\n      },\n    },\n  };\n});"
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000003",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-20, 300],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1000000-0000-4000-8000-000000000001",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true },
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000004",
+      "name": "Reject Invalid",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [200, 460],
+      "parameters": {
+        "options": { "responseCode": 400 },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: false, errors: $json.errors }) }}"
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000005",
+      "name": "Idempotency Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [200, 160],
+      "parameters": {
+        "jsCode": "// Webhook senders retry. Without a guard, one lead is scored and written twice.\n// Static data is per-instance and non-durable — see the README for the Redis upgrade.\nconst TTL_MS = 24 * 60 * 60 * 1000;\nconst store = $getWorkflowStaticData('global');\nstore.seen ??= {};\n\nconst now = Date.now();\nfor (const [key, ts] of Object.entries(store.seen)) {\n  if (now - ts > TTL_MS) delete store.seen[key];\n}\n\nreturn $input.all().map((item) => {\n  const lead = item.json.lead;\n  const key = `${lead.email}::${lead.source}`;\n  const duplicate = Boolean(store.seen[key]);\n  if (!duplicate) store.seen[key] = now;\n\n  return { json: { ...item.json, idempotencyKey: key, duplicate } };\n});"
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000006",
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [420, 160],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1000000-0000-4000-8000-000000000002",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true },
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000007",
+      "name": "Respond Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [640, 60],
+      "parameters": {
+        "options": { "responseCode": 200 },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, duplicate: true, key: $json.idempotencyKey }) }}"
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000008",
+      "name": "Classify Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 260],
+      "parameters": {
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', temperature: 0, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You score inbound sales leads. Reply with JSON only: {\"score\": 0-100, \"intent\": \"buying\"|\"researching\"|\"support\"|\"spam\", \"reason\": string}. Score reflects likelihood of becoming a paying customer.' }, { role: 'user', content: JSON.stringify($json.lead) } ] }) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 20000,
+          "response": { "response": { "neverError": true, "fullResponse": true } }
+        }
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000009",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 260],
+      "parameters": {
+        "jsCode": "// An LLM can return prose, truncated JSON, or a 429 body. Never trust the shape.\n// On any failure the lead is kept and routed to a human rather than dropped.\nconst FALLBACK = { score: 50, intent: 'researching', reason: 'classifier unavailable — routed for manual review', degraded: true };\n\nreturn $input.all().map((item) => {\n  const lead = $('Idempotency Guard').first().json.lead;\n  const status = item.json.statusCode ?? 200;\n  let result = { ...FALLBACK };\n\n  try {\n    if (status >= 400) throw new Error(`classifier HTTP ${status}`);\n    const content = item.json.body?.choices?.[0]?.message?.content;\n    if (!content) throw new Error('no completion content');\n\n    const parsed = JSON.parse(content);\n    const score = Number(parsed.score);\n    if (!Number.isFinite(score) || score < 0 || score > 100) throw new Error('score out of range');\n\n    result = {\n      score: Math.round(score),\n      intent: ['buying', 'researching', 'support', 'spam'].includes(parsed.intent) ? parsed.intent : 'researching',\n      reason: String(parsed.reason ?? '').slice(0, 500),\n      degraded: false,\n    };\n  } catch (error) {\n    result.reason = `${FALLBACK.reason} (${error.message})`;\n  }\n\n  return { json: { lead, classification: result } };\n});"
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000010",
+      "name": "Route by Score",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1080, 260],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "hot",
+              "renameOutput": true,
+              "conditions": {
+                "options": { "version": 2, "leftValue": "", "caseSensitive": false, "typeValidation": "loose" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "c1000000-0000-4000-8000-000000000010",
+                    "operator": { "type": "number", "operation": "gte" },
+                    "leftValue": "={{ $json.classification.score }}",
+                    "rightValue": 70
+                  }
+                ]
+              }
+            },
+            {
+              "outputKey": "warm",
+              "renameOutput": true,
+              "conditions": {
+                "options": { "version": 2, "leftValue": "", "caseSensitive": false, "typeValidation": "loose" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "c1000000-0000-4000-8000-000000000011",
+                    "operator": { "type": "number", "operation": "gte" },
+                    "leftValue": "={{ $json.classification.score }}",
+                    "rightValue": 40
+                  }
+                ]
+              }
+            },
+            {
+              "outputKey": "cold",
+              "renameOutput": true,
+              "conditions": {
+                "options": { "version": 2, "leftValue": "", "caseSensitive": false, "typeValidation": "loose" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "c1000000-0000-4000-8000-000000000012",
+                    "operator": { "type": "number", "operation": "lt" },
+                    "leftValue": "={{ $json.classification.score }}",
+                    "rightValue": 40
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": { "fallbackOutput": 2 }
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000011",
+      "name": "Mark Hot",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1300, 100],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            { "id": "s1000000-0000-4000-8000-000000000001", "name": "route", "type": "string", "value": "sales_immediate" },
+            { "id": "s1000000-0000-4000-8000-000000000002", "name": "slaMinutes", "type": "number", "value": 15 }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000012",
+      "name": "Mark Warm",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1300, 260],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            { "id": "s1000000-0000-4000-8000-000000000003", "name": "route", "type": "string", "value": "nurture_sequence" },
+            { "id": "s1000000-0000-4000-8000-000000000004", "name": "slaMinutes", "type": "number", "value": 1440 }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000013",
+      "name": "Mark Cold",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1300, 420],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            { "id": "s1000000-0000-4000-8000-000000000005", "name": "route", "type": "string", "value": "archive" },
+            { "id": "s1000000-0000-4000-8000-000000000006", "name": "slaMinutes", "type": "number", "value": 0 }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000014",
+      "name": "Upsert to CRM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 260],
+      "parameters": {
+        "url": "https://services.leadconnectorhq.com/contacts/upsert",
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ email: $json.lead.email, name: $json.lead.name, companyName: $json.lead.company, source: $json.lead.source, tags: [$json.route, `score_${$json.classification.score}`, $json.classification.intent], customFields: { leadScore: $json.classification.score, scoreReason: $json.classification.reason, degraded: $json.classification.degraded } }) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 15000,
+          "retry": { "retry": { "maxTries": 3, "waitBetweenTries": 2000 } }
+        }
+      }
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000015",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1740, 260],
+      "parameters": {
+        "options": { "responseCode": 202 },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, route: $json.route, score: $json.classification.score, degraded: $json.classification.degraded }) }}"
+      }
+    }
+  ],
+  "connections": {
+    "Lead Webhook": { "main": [[{ "node": "Validate Payload", "type": "main", "index": 0 }]] },
+    "Validate Payload": { "main": [[{ "node": "Valid?", "type": "main", "index": 0 }]] },
+    "Valid?": {
+      "main": [
+        [{ "node": "Idempotency Guard", "type": "main", "index": 0 }],
+        [{ "node": "Reject Invalid", "type": "main", "index": 0 }]
+      ]
+    },
+    "Idempotency Guard": { "main": [[{ "node": "Duplicate?", "type": "main", "index": 0 }]] },
+    "Duplicate?": {
+      "main": [
+        [{ "node": "Respond Duplicate", "type": "main", "index": 0 }],
+        [{ "node": "Classify Lead", "type": "main", "index": 0 }]
+      ]
+    },
+    "Classify Lead": { "main": [[{ "node": "Parse Classification", "type": "main", "index": 0 }]] },
+    "Parse Classification": { "main": [[{ "node": "Route by Score", "type": "main", "index": 0 }]] },
+    "Route by Score": {
+      "main": [
+        [{ "node": "Mark Hot", "type": "main", "index": 0 }],
+        [{ "node": "Mark Warm", "type": "main", "index": 0 }],
+        [{ "node": "Mark Cold", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mark Hot": { "main": [[{ "node": "Upsert to CRM", "type": "main", "index": 0 }]] },
+    "Mark Warm": { "main": [[{ "node": "Upsert to CRM", "type": "main", "index": 0 }]] },
+    "Mark Cold": { "main": [[{ "node": "Upsert to CRM", "type": "main", "index": 0 }]] },
+    "Upsert to CRM": { "main": [[{ "node": "Respond OK", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": ""
+  },
+  "pinData": {}
+}
