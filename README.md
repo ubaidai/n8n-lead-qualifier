@@ -95,4 +95,6 @@ The secret scan matters more than it sounds: exporting a workflow after pasting 
 
 These are reference implementations written to demonstrate production patterns — not exports of client work, and no client data appears in them. Endpoints are real API shapes; the dead-letter URL is deliberately `example.invalid`.
 
-**Not import-tested against a live n8n instance.** The JSON is built from the current exported schema (`webhook` v2.1, `if` v2.2, `switch` v3.2, `set` v3.4, `code` v2, `httpRequest` v4.2) and passes structural validation, but confirm behaviour in your own instance before relying on it.
+**Verified against n8n 2.32.7:** both workflows import cleanly via `n8n import:workflow`, and every node's type and `typeVersion` was checked against the installed `n8n-nodes-base` node registry (`webhook` v2.1, `if` v2.2, `switch` v3.2, `set` v3.4, `code` v2, `httpRequest` v4.2, `respondToWebhook` v1, `errorTrigger` v1).
+
+Import and schema validity are verified; **runtime behaviour against live APIs is not**. Attach your own credentials and test in your instance before relying on it.
